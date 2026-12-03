@@ -16,11 +16,45 @@ Standalone PS5 (**FW 13.20 & 13.60**) payload that enables Discord Game Base UI 
 
 To re-authenticate later, create an empty `/data/discord_ng/reauth` file (or delete `/data/discord_ng/vault.bin`) and re-run `ps5-discord-ng.elf`.
 
-## Build (WSL + ps5-payload-sdk)
+## PC Companion (serve.py on :8000)
+
+A Lonely-host-style PC companion ships with the repo (stdlib only, no pip installs):
+
+```bat
+python serve.py
+```
+
+Then open **http://localhost:8000** on your PC.
+
+- **PS5 IP + status pills** — live reachability check of elfldr `:9021` and ftpsrv `:2121`.
+- **Send Payload** — pushes `out/ps5-discord-ng.elf` to `<ps5-ip>:9021` in one click.
+- **Manual Token / Switch Account** — uploads `/data/discord_ng/token.txt` (+ `mode.txt`) over FTP `:2121`, then re-sends the payload so `main.c` encrypts it into `vault.bin`, deletes the plaintext, and **hot-updates the live caves without rebooting**.
+- **Re-open :8099 Setup** — creates `/data/discord_ng/reauth` via FTP and re-sends the payload, so the on-console QR/manual setup page (`:8099`) opens again.
+- **Live Log Viewer** — fetches `/data/discord_ng/discord_ng.log` and `state.txt` over FTP `:2121` every 5 s.
+
+The on-console `:8099` setup flow (`src/setup_http.c`) remains fully standalone and works with **no PC at all**; `serve.py` is an optional convenience layer. Routing is direct (no MITM proxy, no voice/WebRTC relay through the PC): Discord UI + voice traffic goes straight from the PS5 to Discord.
+
+## Network Notes
+
+- **nanoDNS**: must **only block Sony/PSN domains** while letting Discord resolve:
+  `discord.com`, `gateway.discord.gg`, `*.discord.media` (and `remote-auth-gateway.discord.gg` for QR login) must pass through.
+- **nexHEN**: requires a nexHEN build that does **not hijack Game Base in NPXS40003** (e.g. one falling back to PlayStation VR), otherwise the Discord Game Base UI is blocked.
+
+## Build
+
+Windows native (LLVM 18 + `C:\Users\gotay\ps5-payload-sdk\win\prospero-clang.cmd`), from the repo root:
+
+```bat
+"C:\Users\gotay\ps5-payload-sdk\win\prospero-clang.cmd" -Wall -Wextra -O2 -I src -o out\ps5-discord-ng.elf src\main.c src\libressl_dyn.c src\vault.c src\remote_auth.c src\qr_svg.c src\setup_http.c -lpthread -lkernel_sys
+```
+
+Or under WSL:
 
 ```bash
-wsl -e bash /mnt/c/Users/RebelGiraffe/Documents/dev/ps5-discord-ng/src/build_payload.sh
+bash src/build_payload.sh
 ```
+
+Re-running `ps5-discord-ng.elf` in the same boot is safe: if the caves are still active it logs `hot token update OK` instead of re-patching (no `SKIP/MISMATCH`).
 
 ## Credits
 - Original project by [geodox](https://github.com/geodox/ps5-discord-ng).

@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ps5-discord-ng — PC Companion</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font-family: system-ui, sans-serif; background:#111; color:#eee; margin:0; padding:24px; }
+  h1 { font-size:1.3em; margin:0 0 4px; }
+  .sub { color:#9ab; margin-bottom:20px; font-size:.9em; }
+  .card { background:#1b1f27; border:1px solid #2c3342; border-radius:10px; padding:16px; margin-bottom:16px; max-width:860px; }
+  input, select, button { font:inherit; border-radius:6px; border:1px solid #3a4356; background:#232a36; color:#eee; padding:8px 10px; }
+  button { background:#2d68c9; border-color:#2d68c9; cursor:pointer; }
+  button.alt { background:#333c4e; border-color:#44506a; }
+  button:disabled { opacity:.5; cursor:wait; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin:6px 0; }
+  .pill { display:inline-block; padding:4px 10px; border-radius:999px; font-size:.8em; }
+  .pill.on  { background:#1d5c2f; color:#c9f5d5; }
+  .pill.off { background:#5c1d1d; color:#f5c9c9; }
+  #log { white-space:pre-wrap; font-family:Consolas,monospace; font-size:.82em; background:#0d1017; border:1px solid #2c3342; border-radius:8px; padding:12px; max-height:340px; overflow:auto; }
+  #msg { min-height:1.2em; font-size:.85em; color:#9fd39f; }
+  #msg.err { color:#f0a0a0; }
+</style>
+</head>
+<body>
+<h1>ps5-discord-ng &mdash; PC Companion</h1>
+<div class="sub">elfldr :9021 &middot; ftpsrv :2121 &middot; on-console setup :8099</div>
+
+<div class="card">
+  <div class="row">
+    <label>PS5 IP:</label>
+    <input id="host" placeholder="192.168.x.x" size="15">
+    <button class="alt" id="probeBtn">Check</button>
+    <span id="pill9021" class="pill off">9021 offline</span>
+    <span id="pill2121" class="pill off">2121 offline</span>
+  </div>
+</div>
+
+<div class="card">
+  <strong>Payload</strong>
+  <div class="row">
+    <button id="sendBtn">Send out/ps5-discord-ng.elf</button>
+    <button class="alt" id="reauthBtn">Re-open :8099 Setup</button>
+    <button class="alt" id="statusBtn">Refresh status/log</button>
+  </div>
+</div>
+
+<div class="card">
+  <strong>Manual Token / Switch Account</strong>
+  <div class="row">
+    <input id="token" placeholder="Discord token" size="40" type="password">
+    <select id="ttype"><option value="raw">raw</option><option value="bearer">Bearer</option></select>
+    <button id="tokBtn">Upload + hot-update</button>
+  </div>
+  <div class="sub">Uploads /data/discord_ng/token.txt (+mode.txt), then re-sends the payload so main.c encrypts it into vault.bin and hot-updates the live caves — no reboot.</div>
+</div>
+
+<div class="card">
+  <strong>Live Log — /data/discord_ng/discord_ng.log</strong>
+  <div id="log">(not loaded)</div>
+</div>
+
+<div id="msg"></div>
+
+<script>
+var $ = function (id) { return document.getElementById(id); };
+var hostInput = $('host');
+try { hostInput.value = localStorage.getItem('ps5ip') || ''; } catch (e) {}
+
+function msg(text, err) {
+  var m = $('msg');
+  m.textContent = text || '\u00a0';
+  m.className = err ? 'err' : '';
+}
+
+function api(path, opts, cb) {
+  fetch(path, opts).then(function (r) { return r.json(); }).then(cb, function (e) { msg('request failed: ' + e, true); });
+}
+
+function refreshPills() {
+  var host = hostInput.value.trim();
+  if (!host) return;
+  try { localStorage.setItem('ps5ip', host); } catch (e) {}
+  api('/api/probe?host=' + encodeURIComponent(host), null, function (r) {
+    $('pill9021').className = 'pill ' + (r.elfldr_9021 ? 'on' : 'off');
+    $('pill9021').textContent = r.elfldr_9021 ? '9021 online' : '9021 offline';
+    $('pill2121').className = 'pill ' + (r.ftpsrv_2121 ? 'on' : 'off');
+    $('pill2121').textContent = r.ftpsrv_2121 ? '2121 online' : '2121 offline';
+  });
+}
+
+function post(path, body, btn) {
+  var host = hostInput.value.trim();
+  if (!host) { msg('enter PS5 IP first', true); return; }
+  body.host = host;
+  if (btn) btn.disabled = true;
+  api(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  }, function (r) {
+    if (btn) btn.disabled = false;
+    msg(r.ok ? ('OK — ' + (r.token || ('sent ' + (r.bytes || 0) + ' bytes'))) : ('error: ' + (r.error || 'unknown')), !r.ok);
+    refreshPills();
+  });
+}
+
+function loadStatus() {
+  var host = hostInput.value.trim();
+  if (!host) return;
+  api('/api/status?host=' + encodeURIComponent(host), null, function (r) {
+    if (!r.ok) { $('log').textContent = r.error || 'unavailable'; return; }
+    $('log').textContent = r.log || '(empty log)';
+    $('log').scrollTop = $('log').scrollHeight;
+    if (r.state) msg('state.txt:\n' + r.state);
+  });
+}
+
+$('probeBtn').onclick = refreshPills;
+$('sendBtn').onclick = function () { post('/api/send-payload', {}, this); };
+$('reauthBtn').onclick = function () { post('/api/reauth', {}, this); };
+$('tokBtn').onclick = function () {
+  post('/api/set-token', { token: $('token').value, type: $('ttype').value }, this);
+};
+$('statusBtn').onclick = loadStatus;
+hostInput.onchange = refreshPills;
+if (hostInput.value) { refreshPills(); loadStatus(); }
+setInterval(function () { if (hostInput.value.trim()) { refreshPills(); loadStatus(); } }, 5000);
+</script>
+</body>
+</html>

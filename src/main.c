@@ -421,6 +421,48 @@ int main(void) {
     uintptr_t da_base = 0, mono_base = 0, sh_cave = 0;
     uintptr_t pd_base = 0, pd_cave = 0;
 
+    /* Hot-update path: if hooks from a previous run are still live in this boot,
+     * do NOT re-write the cave or re-patch (avoids SKIP/MISMATCH + stale caves);
+     * only refresh token fields inside the existing live caves. */
+    int sh_hot = 0, pd_hot = 0;
+    {
+        FILE *sf = fopen(STATE_PATH, "r");
+        if (sf) {
+            int o_sh = 0, o_pd = 0;
+            unsigned long o_shc = 0, o_pdc = 0;
+            char line[128];
+            while (fgets(line, sizeof(line), sf)) {
+                if (sscanf(line, "shell_pid=%d", &o_sh) == 1) { /* ok */ }
+                else if (sscanf(line, "party_pid=%d", &o_pd) == 1) { /* ok */ }
+                else if (sscanf(line, "sh_cave=0x%lx", &o_shc) == 1) { /* ok */ }
+                else if (sscanf(line, "pd_cave=0x%lx", &o_pdc) == 1) { /* ok */ }
+            }
+            fclose(sf);
+            if (o_sh == shell_pid && o_pd == party_pid && o_shc && o_pdc) {
+                uint8_t magic[8] = {0};
+                if (sys_ptrace(PT_ATTACH, shell_pid, 0, 0) == 0 && waitpid(shell_pid, 0, 0) != -1) {
+                    if (remote_read(shell_pid, o_shc, magic, 8) == 0 &&
+                        memcmp(magic, "DSCNGSH2", 8) == 0) {
+                        sh_hot = 1;
+                        sh_cave = (uintptr_t)o_shc;
+                        dlog("SceShellUI cave still active @%#lx — hot update mode\n", o_shc);
+                    }
+                    sys_ptrace(PT_DETACH, shell_pid, 0, 0);
+                }
+                if (sh_hot && sys_ptrace(PT_ATTACH, party_pid, 0, 0) == 0 &&
+                    waitpid(party_pid, 0, 0) != -1) {
+                    if (remote_read(party_pid, o_pdc, magic, 8) == 0 &&
+                        memcmp(magic, "DSCNGPD1", 8) == 0) {
+                        pd_hot = 1;
+                        pd_cave = (uintptr_t)o_pdc;
+                        dlog("ScePartyDaemon cave still active @%#lx — hot update mode\n", o_pdc);
+                    }
+                    sys_ptrace(PT_DETACH, party_pid, 0, 0);
+                }
+            }
+        }
+    }
+
     /* ---- 1. Install into SceShellUI ---- */
     if (sys_ptrace(PT_ATTACH, shell_pid, 0, 0) || waitpid(shell_pid, 0, 0) == -1) {
         dlog("FAIL attach SceShellUI\n");
@@ -443,6 +485,16 @@ int main(void) {
             sys_ptrace(PT_DETACH, shell_pid, 0, 0);
             goto done;
         }
+        if (sh_hot) {
+            /* Refresh token/type/raw_mode in the already-active cave only */
+            uint8_t ztok[256] = {0}, ztyp[32] = {0};
+            memcpy(ztok, token, strlen(token));
+            memcpy(ztyp, tok_type, strlen(tok_type));
+            remote_write_d(shell_pid, sh_cave + 0x78, &raw_mode, 4);
+            remote_write_d(shell_pid, sh_cave + 0x80, ztok, sizeof(ztok));
+            remote_write_d(shell_pid, sh_cave + 0x180, ztyp, sizeof(ztyp));
+            dlog("SceShellUI hot token update OK (cave @%#lx)\n", (unsigned long)sh_cave);
+        } else {
         sh_cave = remote_mmap_rwx(shell_pid, g, SH_CAVE_SIZE);
         if (!sh_cave) {
             sys_ptrace(PT_DETACH, shell_pid, 0, 0);
@@ -503,6 +555,7 @@ int main(void) {
         patch_fn(shell_pid, da_base + fw->da_send_text,   orig_send,  16, sh_cave + SH_SYM_HOOK_SEND_TEXT,   "da_send_text");
         patch_fn(shell_pid, da_base + fw->da_get_link_st, o_link,     14, sh_cave + SH_SYM_HOOK_KEEP_ALIVE,  "da_get_link_st");
         patch_fn(shell_pid, da_base + fw->da_get_csus_st, fw->o_csus, 15, sh_cave + SH_SYM_HOOK_KEEP_ALIVE,  "da_get_csus_st");
+        }
     }
     sys_ptrace(PT_DETACH, shell_pid, 0, 0);
     dlog("SceShellUI detached OK\n");
@@ -520,6 +573,14 @@ int main(void) {
             sys_ptrace(PT_DETACH, party_pid, 0, 0);
             goto done;
         }
+        if (pd_hot) {
+            uint8_t ztok[256] = {0}, ztyp[32] = {0};
+            memcpy(ztok, token, strlen(token));
+            memcpy(ztyp, tok_type, strlen(tok_type));
+            remote_write_d(party_pid, pd_cave + 0x50, ztok, sizeof(ztok));
+            remote_write_d(party_pid, pd_cave + 0x150, ztyp, sizeof(ztyp));
+            dlog("ScePartyDaemon hot token update OK (cave @%#lx)\n", (unsigned long)pd_cave);
+        } else {
         pd_cave = remote_mmap_rwx(party_pid, g, PD_CAVE_SIZE);
         if (!pd_cave) {
             sys_ptrace(PT_DETACH, party_pid, 0, 0);
@@ -562,6 +623,7 @@ int main(void) {
         patch_fn(party_pid, pd_base + fw->pd_join_start,  o_join,     14, pd_cave + PD_SYM_HOOK_JOIN_START,   "pd_join_start");
         patch_fn(party_pid, pd_base + fw->pd_get_userctx, fw->o_uctx, 18, pd_cave + PD_SYM_HOOK_GET_USER_CTX, "pd_get_user_ctx");
         patch_fn(party_pid, pd_base + fw->pd_token_job,   o_tjob,     14, pd_cave + PD_SYM_HOOK_TOKEN_JOB_RUN,"pd_token_job");
+        }
     }
     sys_ptrace(PT_DETACH, party_pid, 0, 0);
     dlog("ScePartyDaemon detached OK\n");
