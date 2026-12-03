@@ -1,0 +1,1314 @@
+extern "C" {
+#include "presence.h"
+#include "stream_avcap.h"
+#include "stream_dave.h"
+#include "stream_gw.h"
+#include "stream_log.h"
+#include "stream_rtp.h"
+#include "stream_ws.h"
+}
+
+#include <nlohmann/json.hpp>
+#include <openssl/aead.h>
+#include <openssl/sha.h>
+#include <ps5/mdbg.h>
+
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <pthread.h>
+#include <string>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <time.h>
+#include <unistd.h>
+#include <vector>
+
+using json = nlohmann::json;
+
+extern "C" int sceKernelGetOpenPsId(uint8_t out[16]) __attribute__((weak));
+extern "C" int ps5_bridge_write(pid_t pid, uintptr_t addr, const void *buf, size_t len);
+
+/* ---- Vault reader (byte-for-byte compatible with src/vault.c) ---- */
+static const uint8_t VAULT_MAGIC[8] = {'D','S','C','N','G','V','0','1'};
+#define VAULT_PATH "/data/discord_ng/vault.bin"
+#define TOKEN_FALLBACK_PATH "/data/discord_ng/token.txt"
+
+struct vault_creds {
+    uint32_t raw_mode;
+    char token[256];
+    char username[64];
+};
+
+struct vault_file_hdr {
+    uint8_t  magic[8];
+    uint8_t  salt[16];
+    uint8_t  iv[12];
+    uint32_t ct_len;
+    uint8_t  tag[16];
+};
+
+static void vault_get_console_id(uint8_t out[16]) {
+    memset(out, 0, 16);
+    if (sceKernelGetOpenPsId && sceKernelGetOpenPsId(out) == 0) {
+        int nz = 0;
+        for (int i = 0; i < 16; i++) nz |= out[i];
+        if (nz) return;
+    }
+    char uuid[64] = {0};
+    size_t sz = sizeof(uuid);
+    if (sysctlbyname("kern.hostuuid", uuid, &sz, NULL, 0) == 0 && sz > 0) {
+        uint8_t h[32];
+        SHA256((const uint8_t *)uuid, sz, h);
+        memcpy(out, h, 16);
+    }
+}
+
+static int load_discord_token(std::string &out_token, std::string &out_user) {
+    int fd = open(VAULT_PATH, O_RDONLY);
+    if (fd >= 0) {
+        vault_file_hdr hdr;
+        if (read(fd, &hdr, sizeof(hdr)) == (ssize_t)sizeof(hdr) &&
+            memcmp(hdr.magic, VAULT_MAGIC, 8) == 0 &&
+            hdr.ct_len == sizeof(vault_creds)) {
+            uint8_t ct_and_tag[sizeof(vault_creds) + 16];
+            if (read(fd, ct_and_tag, hdr.ct_len) == (ssize_t)hdr.ct_len) {
+                memcpy(ct_and_tag + hdr.ct_len, hdr.tag, 16);
+                uint8_t psid[16];
+                vault_get_console_id(psid);
+                const char *domain = "ps5-discord-ng-vault-v1";
+                uint8_t material[64];
+                size_t dlen = strlen(domain);
+                memcpy(material, domain, dlen);
+                memcpy(material + dlen, psid, 16);
+                memcpy(material + dlen + 16, hdr.salt, 16);
+                uint8_t key[32];
+                SHA256(material, dlen + 32, key);
+
+                EVP_AEAD_CTX ctx;
+                EVP_AEAD_CTX_zero(&ctx);
+                vault_creds creds;
+                memset(&creds, 0, sizeof(creds));
+                size_t pt_len = 0;
+                if (EVP_AEAD_CTX_init(&ctx, EVP_aead_aes_256_gcm(), key, 32, 16, NULL) &&
+                    EVP_AEAD_CTX_open(&ctx, (uint8_t *)&creds, &pt_len, sizeof(creds),
+                                      hdr.iv, sizeof(hdr.iv),
+                                      ct_and_tag, hdr.ct_len + 16, NULL, 0)) {
+                    EVP_AEAD_CTX_cleanup(&ctx);
+                    close(fd);
+                    creds.token[sizeof(creds.token) - 1] = '\0';
+                    creds.username[sizeof(creds.username) - 1] = '\0';
+                    out_token = creds.token;
+                    out_user = creds.username;
+                    log_redact_secret(creds.token);
+                    log_redact_secret(creds.username);
+                    slog("[gw] loaded token from vault.bin\n");
+                    return 0;
+                }
+                EVP_AEAD_CTX_cleanup(&ctx);
+            }
+        }
+        close(fd);
+    }
+
+    FILE *f = fopen(TOKEN_FALLBACK_PATH, "rb");
+    if (f) {
+        char buf[300] = {0};
+        if (fgets(buf, sizeof(buf), f)) {
+            size_t n = strlen(buf);
+            while (n > 0 && (buf[n - 1] == '\r' || buf[n - 1] == '\n' || buf[n - 1] == ' '))
+                buf[--n] = '\0';
+            if (n > 10) {
+                out_token = buf;
+                fclose(f);
+                log_redact_secret(buf);
+                slog("[gw] loaded token from token.txt\n");
+                return 0;
+            }
+        }
+        fclose(f);
+    }
+    return -1;
+}
+
+static uint64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
+}
+
+/* ---- Global coordinator state ---- */
+static pthread_mutex_t g_mtx = PTHREAD_MUTEX_INITIALIZER;
+static std::atomic<int> g_quit{0};
+static pthread_t g_gw_thr;
+static int g_gw_thr_started = 0;
+
+static std::string g_token;
+static stream_ws_t *g_main_ws = NULL;
+
+static stream_status_t g_st;
+static std::string g_session_id;
+static std::string g_voice_session_id;
+
+/* Stream start request & server-update handshake */
+static int g_want_stream = 0;
+static int g_want_stop = 0;
+static int g_waiting_voice_claim = 0;
+static int g_use_bridge = 0;
+static uint64_t g_connect_start_ms = 0;
+static stream_avcap_cfg_t g_req_cfg = { 1280, 720, 30, 5000000, 128000 };
+
+/* ---- SceDiscordDaemon (libdiscord.sprx) bridge cave layout ---- */
+struct dd_bridge_ctx {
+    uint64_t magic;              /* 0x00: "DSCNGDD1" */
+    uint64_t ld_base;            /* 0x08 */
+    uint64_t orig_gw_send;       /* 0x10 */
+    uint64_t orig_ws_poll;       /* 0x18 */
+    uint64_t fn_ws_send_text;    /* 0x20 */
+    uint64_t fn_json_get;        /* 0x28 */
+    uint64_t fn_json_as_str;     /* 0x30 */
+    uint64_t fn_free_sized;      /* 0x38 */
+    uint64_t gw_ws;              /* 0x40 */
+    uint64_t cnt_gw_send;        /* 0x48 */
+    uint64_t cnt_ws_poll;        /* 0x50 */
+    uint64_t cnt_cmd_sent;       /* 0x58 */
+    uint32_t sc_seq;             /* 0x60 */
+    uint32_t ssu_seq;            /* 0x64 */
+    uint32_t cmd_ready;          /* 0x68 */
+    uint32_t cmd_len;            /* 0x6c */
+    uint64_t last_poll_ws;       /* 0x70 */
+    uint64_t last_poll_state;    /* 0x78 */
+    char cmd_json[512];          /* 0x80 */
+    char sc_stream_key[128];     /* 0x280 */
+    char sc_rtc_server_id[32];   /* 0x300 */
+    char sc_rtc_channel_id[32];  /* 0x320 */
+    char ssu_stream_key[128];    /* 0x340 */
+    char ssu_endpoint[128];      /* 0x3c0 */
+    char ssu_token[128];         /* 0x440 */
+};
+
+static int g_dd_pid = 0;
+static uint64_t g_dd_cave = 0;
+static uint32_t g_dd_last_sc_seq = 0;
+static uint32_t g_dd_last_ssu_seq = 0;
+
+static int bridge_read(dd_bridge_ctx *out) {
+    if (g_dd_pid <= 0 || g_dd_cave == 0) return -1;
+    if (mdbg_copyout(g_dd_pid, (intptr_t)g_dd_cave, out, sizeof(*out)) != 0) return -1;
+    if (memcmp(&out->magic, "DSCNGDD1", 8) != 0) return -1;
+    return 0;
+}
+
+static int bridge_is_ready(void) {
+    dd_bridge_ctx ctx;
+    if (bridge_read(&ctx) != 0) return 0;
+    return (ctx.gw_ws != 0);
+}
+
+static int bridge_send_json(const json &j) {
+    if (g_dd_pid <= 0 || g_dd_cave == 0) return -1;
+    std::string s = j.dump();
+    if (s.size() == 0 || s.size() >= 511) return -1;
+
+    /* Wait briefly if previous command is still queued */
+    for (int i = 0; i < 40; i++) {
+        uint32_t ready = 0;
+        if (mdbg_copyout(g_dd_pid, (intptr_t)(g_dd_cave + offsetof(dd_bridge_ctx, cmd_ready)),
+                         &ready, sizeof(ready)) != 0) return -1;
+        if (ready == 0) break;
+        usleep(10000);
+    }
+
+    /* Write cmd_json first, then {cmd_ready=1, cmd_len=len} in one brief PT_IO write */
+    struct {
+        uint32_t ready;
+        uint32_t len;
+        uint64_t reserved[2];
+        char json[512];
+    } pkt;
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.ready = 1;
+    pkt.len = (uint32_t)s.size();
+    memcpy(pkt.json, s.data(), s.size());
+
+    if (ps5_bridge_write(g_dd_pid, (uintptr_t)(g_dd_cave + offsetof(dd_bridge_ctx, cmd_ready)),
+                         &pkt, sizeof(pkt)) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static std::string g_stream_key;
+static std::string g_rtc_server_id;
+static std::string g_rtc_channel_id;
+static std::string g_stream_endpoint;
+static std::string g_stream_token;
+static int g_have_stream_create = 0;
+static int g_have_stream_server = 0;
+
+/* Active stream session */
+static pthread_t g_stream_thr;
+static int g_stream_thr_running = 0;
+static std::atomic<int> g_stream_stop{0};
+static std::atomic<int> g_stream_force_kf{0};
+static std::atomic<int> g_want_paused{-1}; /* -1 = no change, 0 = resume, 1 = pause */
+
+/* ---- Stream Media Pump Context ---- */
+struct media_ctx {
+    stream_avcap_t *cap;
+    stream_dave_t  *dave;
+    stream_rtp_t   *rtp;
+    uint32_t video_ssrc;
+    uint32_t audio_ssrc;
+    std::atomic<int> stop{0};
+    std::atomic<int> video_dead{0};
+    std::atomic<int> start_paused{0};
+};
+
+static void *video_pump_thread(void *arg) {
+    media_ctx *m = (media_ctx *)arg;
+    const size_t raw_cap = 0x180000;
+    const size_t enc_cap = 0x188000;
+    uint8_t *raw = (uint8_t *)malloc(raw_cap);
+    uint8_t *enc = (uint8_t *)malloc(enc_cap);
+    if (!raw || !enc) {
+        free(raw); free(enc);
+        return NULL;
+    }
+
+    uint64_t t0_ms = now_ms();
+    uint64_t stat_t = t0_ms;
+    uint64_t stat_bytes = 0;
+    uint32_t stat_frames = 0;
+    uint64_t privacy_since = 0;
+    int paused_sent = m->start_paused.exchange(0);
+
+    slog("[video] pump started\n");
+    while (!m->stop.load() && !g_stream_stop.load()) {
+        if (g_stream_force_kf.exchange(0)) {
+            stream_avcap_request_keyframe(m->cap);
+        }
+
+        int is_kf = 0;
+        uint64_t pts_us = 0;
+        int n = stream_avcap_read_video(m->cap, raw, raw_cap, &is_kf, &pts_us);
+        if (n == 0) {
+            /* Privacy-guarded / PS5 Home screen (0x8195000e): auto-pause after 500ms */
+            uint64_t t_now = now_ms();
+            if (privacy_since == 0) privacy_since = t_now;
+            if (!paused_sent && (t_now - privacy_since >= 500)) {
+                paused_sent = 1;
+                g_want_paused.store(1);
+                pthread_mutex_lock(&g_mtx);
+                g_st.paused = 1;
+                g_st.live_fps = 0;
+                g_st.live_video_kbps = 0;
+                pthread_mutex_unlock(&g_mtx);
+                slog("[video] Home/privacy screen -> OP 22 STREAM_SET_PAUSED (paused=true)\n");
+            }
+            usleep(33000);
+            continue;
+        }
+        if (n < 0) {
+            slog("[video] ReadVideo ended (%#x) — pausing stream until a game resumes\n", n);
+            m->video_dead.store(1);
+            break;
+        }
+
+        privacy_since = 0;
+        if (paused_sent) {
+            paused_sent = 0;
+            g_want_paused.store(0);
+            pthread_mutex_lock(&g_mtx);
+            g_st.paused = 0;
+            pthread_mutex_unlock(&g_mtx);
+            stream_avcap_request_keyframe(m->cap);
+            slog("[video] Game resumed -> OP 22 STREAM_SET_PAUSED (paused=false) + keyframe\n");
+        }
+
+        size_t out_len = 0;
+        int drc = stream_dave_encrypt(m->dave, 1, m->video_ssrc,
+                                      raw, (size_t)n, enc, enc_cap, &out_len);
+        if (drc != 0 || out_len == 0) continue;
+
+        uint64_t t_now = now_ms();
+        uint32_t rtp_ts = (uint32_t)((t_now - t0_ms) * 90ULL);
+        stream_rtp_send_h264(m->rtp, enc, out_len, rtp_ts);
+
+        if (stream_rtp_poll_rtcp(m->rtp)) {
+            slog("[video] RTCP PLI/FIR -> RequestKeyFrame\n");
+            stream_avcap_request_keyframe(m->cap);
+        }
+
+        stat_bytes += out_len;
+        stat_frames++;
+
+        pthread_mutex_lock(&g_mtx);
+        g_st.video_frames++;
+        if (is_kf) g_st.video_keyframes++;
+        g_st.video_bytes += out_len;
+        g_st.dave_version = stream_dave_active_version(m->dave);
+        if (t_now - stat_t >= 1000) {
+            uint64_t dt = t_now - stat_t;
+            g_st.live_video_kbps = (uint32_t)((stat_bytes * 8ULL) / dt);
+            g_st.live_fps = (uint32_t)((stat_frames * 1000ULL) / dt);
+            stat_t = t_now;
+            stat_bytes = 0;
+            stat_frames = 0;
+        }
+        pthread_mutex_unlock(&g_mtx);
+    }
+
+    slog("[video] pump stopped\n");
+    free(raw);
+    free(enc);
+    return NULL;
+}
+
+static void *audio_pump_thread(void *arg) {
+    media_ctx *m = (media_ctx *)arg;
+    uint8_t opus[1276];
+    uint8_t enc[1500];
+    uint32_t rtp_ts = 0;
+
+    slog("[audio] pump started\n");
+    while (!m->stop.load() && !g_stream_stop.load()) {
+        int n = stream_avcap_read_audio_opus(m->cap, opus, sizeof(opus));
+        if (n < 0) {
+            slog("[audio] ReadAudio/Opus ended (%d)\n", n);
+            break;
+        }
+        if (n == 0) continue;
+
+        size_t out_len = 0;
+        int drc = stream_dave_encrypt(m->dave, 0, m->audio_ssrc,
+                                      opus, (size_t)n, enc, sizeof(enc), &out_len);
+        if (drc == 0 && out_len > 0) {
+            stream_rtp_send_opus(m->rtp, enc, out_len, rtp_ts);
+            pthread_mutex_lock(&g_mtx);
+            g_st.audio_packets++;
+            g_st.audio_bytes += out_len;
+            pthread_mutex_unlock(&g_mtx);
+        }
+        rtp_ts += 960;
+    }
+
+    slog("[audio] pump stopped\n");
+    return NULL;
+}
+
+static void ws_send_json(stream_ws_t *ws, const json &j) {
+    if (!ws) return;
+    std::string s = j.dump();
+    stream_ws_send_text(ws, s.c_str(), s.size());
+}
+
+static void ws_send_dave_bin(stream_ws_t *ws, uint8_t op, const uint8_t *payload, size_t len) {
+    if (!ws) return;
+    std::vector<uint8_t> buf(1 + len);
+    buf[0] = op;
+    if (len > 0 && payload) memcpy(buf.data() + 1, payload, len);
+    stream_ws_send_binary(ws, buf.data(), buf.size());
+}
+
+/* ---- Stream Voice Gateway v8 Session Thread ---- */
+static void *stream_session_thread(void *arg) {
+    (void)arg;
+    std::string endpoint, token, server_id, channel_id, self_uid, sess_id;
+    stream_avcap_cfg_t cfg;
+
+    pthread_mutex_lock(&g_mtx);
+    endpoint   = g_stream_endpoint;
+    token      = g_stream_token;
+    server_id  = g_rtc_server_id;
+    channel_id = g_rtc_channel_id;
+    self_uid   = g_st.user_id;
+    sess_id    = g_use_bridge ? g_voice_session_id : g_session_id;
+    cfg        = g_req_cfg;
+    pthread_mutex_unlock(&g_mtx);
+
+    /* Parse endpoint host[:port] */
+    std::string host = endpoint;
+    uint16_t port = 443;
+    auto colon = host.rfind(':');
+    if (colon != std::string::npos) {
+        port = (uint16_t)atoi(host.c_str() + colon + 1);
+        host = host.substr(0, colon);
+    }
+
+    slog("[stream] connecting to wss://%s:%u/?v=8 (server_id=%s chan=%s)\n",
+         host.c_str(), (unsigned)port, server_id.c_str(), channel_id.c_str());
+
+    stream_ws_t *vws = stream_ws_connect(host.c_str(), port, "/?v=8");
+    if (!vws) {
+        pthread_mutex_lock(&g_mtx);
+        g_st.state = STREAM_STATE_ERROR;
+        snprintf(g_st.last_error, sizeof(g_st.last_error), "Stream Voice WS connect failed");
+        g_stream_thr_running = 0;
+        pthread_mutex_unlock(&g_mtx);
+        return NULL;
+    }
+
+    stream_dave_t *dave = stream_dave_create();
+    stream_rtp_t *rtp = NULL;
+    stream_avcap_t *cap = NULL;
+    media_ctx mctx;
+    pthread_t v_thr = 0, a_thr = 0;
+    int pumps_started = 0;
+    int cap_paused_for_game = 0;
+    uint64_t next_reopen_ms = 0;
+
+    uint32_t audio_ssrc = 0, video_ssrc = 0, rtx_ssrc = 0;
+    uint64_t hb_interval = 15000;
+    uint64_t last_hb = now_ms();
+    int64_t seq_ack = -1;
+
+    uint64_t dave_group_id = 0;
+    if (!channel_id.empty()) {
+        dave_group_id = strtoull(channel_id.c_str(), NULL, 10);
+    } else if (!server_id.empty()) {
+        dave_group_id = strtoull(server_id.c_str(), NULL, 10) - 1ULL;
+    }
+
+    /* Send Voice OP 0 IDENTIFY */
+    json ident = {
+        {"op", 0},
+        {"d", {
+            {"server_id", server_id},
+            {"user_id", self_uid},
+            {"session_id", sess_id},
+            {"token", token},
+            {"video", true},
+            {"streams", json::array({
+                {{"type", "video"}, {"rid", "100"}, {"quality", 100}}
+            })},
+            {"max_dave_protocol_version", 1}
+        }}
+    };
+    ws_send_json(vws, ident);
+
+    while (!g_stream_stop.load() && !g_quit.load()) {
+        uint64_t t = now_ms();
+        if (hb_interval > 0 && t - last_hb >= hb_interval) {
+            json hb = {
+                {"op", 3},
+                {"d", {{"t", (uint64_t)time(NULL) * 1000ULL}, {"seq_ack", seq_ack}}}
+            };
+            ws_send_json(vws, hb);
+            last_hb = t;
+        }
+
+        /* Handle game closed (ReadVideo 0x81950009): pause on Discord & poll for next game */
+        if (pumps_started && mctx.video_dead.load()) {
+            mctx.stop.store(1);
+            if (v_thr) { pthread_join(v_thr, NULL); v_thr = 0; }
+            if (a_thr) { pthread_join(a_thr, NULL); a_thr = 0; }
+            if (cap) { stream_avcap_close(cap); cap = NULL; }
+            pumps_started = 0;
+            cap_paused_for_game = 1;
+            next_reopen_ms = t + 1500;
+            int already_paused = 0;
+            pthread_mutex_lock(&g_mtx);
+            already_paused = g_st.paused;
+            g_st.paused = 1;
+            g_st.live_fps = 0;
+            g_st.live_video_kbps = 0;
+            pthread_mutex_unlock(&g_mtx);
+            if (!already_paused) {
+                g_want_paused.store(1);
+                slog("[stream] Game closed -> OP 22 STREAM_SET_PAUSED (paused=true), waiting for game\n");
+            }
+        } else if (cap_paused_for_game && t >= next_reopen_ms) {
+            next_reopen_ms = t + 1500;
+            cap = stream_avcap_open(&cfg);
+            if (cap) {
+                mctx.cap = cap;
+                mctx.stop.store(0);
+                mctx.video_dead.store(0);
+                /* Keep stream paused until video_pump_thread receives the first real frame */
+                mctx.start_paused.store(1);
+                pthread_create(&v_thr, NULL, video_pump_thread, &mctx);
+                pthread_create(&a_thr, NULL, audio_pump_thread, &mctx);
+                pumps_started = 1;
+                cap_paused_for_game = 0;
+            }
+        }
+
+        uint8_t op_ws = 0;
+        uint8_t *buf = NULL;
+        size_t len = 0;
+        uint16_t close_code = 0;
+        int rr = stream_ws_recv(vws, 100, &op_ws, &buf, &len, &close_code);
+        if (rr < 0) {
+            slog("[stream] Voice WS closed (code=%u)\n", (unsigned)close_code);
+            break;
+        }
+        if (rr == 0) continue;
+
+        if (op_ws == WS_OP_BINARY && len >= 3) {
+            uint16_t seq = (uint16_t)(((uint16_t)buf[0] << 8) | buf[1]);
+            uint8_t vop = buf[2];
+            const uint8_t *payload = buf + 3;
+            size_t plen = len - 3;
+            seq_ack = (int64_t)seq;
+
+            if (vop == 25) {
+                stream_dave_on_external_sender(dave, payload, plen);
+            } else if (vop == 27) {
+                uint8_t *cw = NULL;
+                size_t cw_len = 0;
+                stream_dave_on_proposals(dave, payload, plen, &cw, &cw_len);
+                if (cw && cw_len > 0) {
+                    ws_send_dave_bin(vws, 28, cw, cw_len);
+                    free(cw);
+                }
+            } else if (vop == 29 || vop == 30) {
+                uint16_t tid = 0;
+                int send_ready = 0, invalid = 0;
+                if (vop == 29) stream_dave_on_commit(dave, payload, plen, &tid, &send_ready, &invalid);
+                else           stream_dave_on_welcome(dave, payload, plen, &tid, &send_ready, &invalid);
+                if (invalid) {
+                    ws_send_json(vws, {{"op", 31}, {"d", {{"transition_id", tid}}}});
+                    uint8_t *kp = NULL; size_t kp_len = 0;
+                    stream_dave_init(dave, 1, dave_group_id, self_uid.c_str(),
+                                     video_ssrc, audio_ssrc, &kp, &kp_len);
+                    if (kp && kp_len > 0) { ws_send_dave_bin(vws, 26, kp, kp_len); free(kp); }
+                } else if (send_ready) {
+                    ws_send_json(vws, {{"op", 23}, {"d", {{"transition_id", tid}}}});
+                } else if (tid == 0) {
+                    g_stream_force_kf.store(1);
+                }
+            }
+        } else if (op_ws == WS_OP_TEXT) {
+            json msg = json::parse((const char *)buf, (const char *)buf + len, nullptr, false);
+            if (!msg.is_discarded() && msg.contains("op")) {
+                int vop = msg["op"].get<int>();
+                if (msg.contains("seq") && msg["seq"].is_number_integer()) {
+                    seq_ack = msg["seq"].get<int64_t>();
+                }
+                const json &d = msg.contains("d") ? msg["d"] : json::object();
+
+                if (vop == 8) { /* HELLO */
+                    if (d.contains("heartbeat_interval"))
+                        hb_interval = (uint64_t)d["heartbeat_interval"].get<double>();
+                    slog("[stream] Voice HELLO hb=%llu ms\n", (unsigned long long)hb_interval);
+                } else if (vop == 2) { /* READY */
+                    std::string sfu_ip = d.value("ip", "");
+                    uint16_t sfu_port = (uint16_t)d.value("port", 0);
+                    audio_ssrc = d.value("ssrc", 0u);
+                    if (d.contains("streams") && d["streams"].is_array() && !d["streams"].empty()) {
+                        video_ssrc = d["streams"][0].value("ssrc", audio_ssrc + 1);
+                        rtx_ssrc   = d["streams"][0].value("rtx_ssrc", video_ssrc + 1);
+                    } else {
+                        video_ssrc = audio_ssrc + 1;
+                        rtx_ssrc   = audio_ssrc + 2;
+                    }
+                    slog("[stream] Voice READY sfu=%s:%u a_ssrc=%u v_ssrc=%u rtx=%u\n",
+                         sfu_ip.c_str(), (unsigned)sfu_port, audio_ssrc, video_ssrc, rtx_ssrc);
+
+                    rtp = stream_rtp_open(sfu_ip.c_str(), sfu_port, video_ssrc, audio_ssrc);
+                    char my_ip[64] = {0};
+                    uint16_t my_port = 0;
+                    if (!rtp || stream_rtp_ip_discovery(rtp, audio_ssrc, my_ip, &my_port) != 0) {
+                        pthread_mutex_lock(&g_mtx);
+                        g_st.state = STREAM_STATE_ERROR;
+                        snprintf(g_st.last_error, sizeof(g_st.last_error), "UDP IP discovery failed");
+                        pthread_mutex_unlock(&g_mtx);
+                        free(buf);
+                        break;
+                    }
+
+                    /* OP 1 SELECT_PROTOCOL */
+                    json sp = {
+                        {"op", 1},
+                        {"d", {
+                            {"protocol", "udp"},
+                            {"data", {
+                                {"address", my_ip},
+                                {"port", my_port},
+                                {"mode", "aead_aes256_gcm_rtpsize"}
+                            }},
+                            {"codecs", json::array({
+                                {{"name", "opus"}, {"type", "audio"}, {"priority", 1000}, {"payload_type", 120}},
+                                {{"name", "H264"}, {"type", "video"}, {"priority", 1000}, {"payload_type", 103},
+                                 {"rtx_payload_type", 104}, {"encode", true}, {"decode", true}}
+                            })}
+                        }}
+                    };
+                    ws_send_json(vws, sp);
+                } else if (vop == 4) { /* SESSION_DESCRIPTION */
+                    uint16_t dave_ver = (uint16_t)d.value("dave_protocol_version", 0);
+                    slog("[stream] SESSION_DESCRIPTION mode=%s dave_v=%u\n",
+                         d.value("mode", "?").c_str(), (unsigned)dave_ver);
+
+                    if (d.contains("secret_key") && d["secret_key"].is_array() && d["secret_key"].size() == 32) {
+                        uint8_t sk[32];
+                        for (int i = 0; i < 32; i++) sk[i] = (uint8_t)d["secret_key"][i].get<int>();
+                        stream_rtp_set_key(rtp, sk);
+                    }
+
+                    uint8_t *kp = NULL;
+                    size_t kp_len = 0;
+                    stream_dave_init(dave, dave_ver, dave_group_id, self_uid.c_str(),
+                                     video_ssrc, audio_ssrc, &kp, &kp_len);
+                    if (kp && kp_len > 0) {
+                        ws_send_dave_bin(vws, 26, kp, kp_len);
+                        free(kp);
+                    }
+
+                    /* OP 5 SPEAKING (SOUNDSHARE = 2) */
+                    ws_send_json(vws, {
+                        {"op", 5},
+                        {"d", {{"speaking", 2}, {"delay", 0}, {"ssrc", audio_ssrc}}}
+                    });
+
+                    /* OP 12 VIDEO */
+                    ws_send_json(vws, {
+                        {"op", 12},
+                        {"d", {
+                            {"audio_ssrc", audio_ssrc},
+                            {"video_ssrc", video_ssrc},
+                            {"rtx_ssrc", rtx_ssrc},
+                            {"streams", json::array({
+                                {
+                                    {"type", "video"},
+                                    {"rid", "100"},
+                                    {"ssrc", video_ssrc},
+                                    {"active", true},
+                                    {"quality", 100},
+                                    {"rtx_ssrc", rtx_ssrc},
+                                    {"max_bitrate", (int)cfg.bitrate},
+                                    {"max_framerate", (int)cfg.fps},
+                                    {"max_resolution", {
+                                        {"type", "fixed"},
+                                        {"width", (int)cfg.width},
+                                        {"height", (int)cfg.height}
+                                    }}
+                                }
+                            })}
+                        }}
+                    });
+
+                    /* Start Avcap2 HW capture & pumps! */
+                    if (!pumps_started) {
+                        cap = stream_avcap_open(&cfg);
+                        if (!cap) {
+                            pthread_mutex_lock(&g_mtx);
+                            g_st.state = STREAM_STATE_ERROR;
+                            snprintf(g_st.last_error, sizeof(g_st.last_error), "Avcap2 open failed (is a game open?)");
+                            pthread_mutex_unlock(&g_mtx);
+                            free(buf);
+                            break;
+                        }
+                        mctx.cap = cap;
+                        mctx.dave = dave;
+                        mctx.rtp = rtp;
+                        mctx.video_ssrc = video_ssrc;
+                        mctx.audio_ssrc = audio_ssrc;
+                        mctx.stop.store(0);
+                        mctx.video_dead.store(0);
+
+                        pthread_create(&v_thr, NULL, video_pump_thread, &mctx);
+                        pthread_create(&a_thr, NULL, audio_pump_thread, &mctx);
+                        pumps_started = 1;
+
+                        pthread_mutex_lock(&g_mtx);
+                        g_st.state = STREAM_STATE_LIVE;
+                        g_st.last_error[0] = '\0';
+                        g_st.width = cfg.width;
+                        g_st.height = cfg.height;
+                        g_st.fps = cfg.fps;
+                        g_st.bitrate = cfg.bitrate;
+                        pthread_mutex_unlock(&g_mtx);
+                        slog("[stream] === GO LIVE ACTIVE (%ux%u@%u %u bps) ===\n",
+                             cfg.width, cfg.height, cfg.fps, cfg.bitrate);
+                    }
+                } else if (vop == 11) { /* CLIENTS_CONNECT */
+                    if (d.contains("user_ids") && d["user_ids"].is_array()) {
+                        for (auto &u : d["user_ids"]) {
+                            if (u.is_string()) stream_dave_add_user(dave, u.get<std::string>().c_str());
+                        }
+                        g_stream_force_kf.store(1);
+                    }
+                } else if (vop == 13) { /* CLIENT_DISCONNECT */
+                    if (d.contains("user_id") && d["user_id"].is_string()) {
+                        stream_dave_remove_user(dave, d["user_id"].get<std::string>().c_str());
+                    }
+                } else if (vop == 21) { /* DAVE_PREPARE_TRANSITION */
+                    uint16_t tid = (uint16_t)d.value("transition_id", 0);
+                    uint16_t pv  = (uint16_t)d.value("protocol_version", 0);
+                    if (stream_dave_prepare_transition(dave, tid, pv)) {
+                        ws_send_json(vws, {{"op", 23}, {"d", {{"transition_id", tid}}}});
+                    }
+                } else if (vop == 22) { /* DAVE_EXECUTE_TRANSITION */
+                    uint16_t tid = (uint16_t)d.value("transition_id", 0);
+                    stream_dave_execute_transition(dave, tid);
+                    g_stream_force_kf.store(1);
+                } else if (vop == 24) { /* DAVE_PREPARE_EPOCH */
+                    uint16_t ep = (uint16_t)d.value("epoch", 0);
+                    uint16_t pv = (uint16_t)d.value("protocol_version", 0);
+                    uint8_t *kp = NULL; size_t kp_len = 0;
+                    stream_dave_prepare_epoch(dave, ep, pv, &kp, &kp_len);
+                    if (kp && kp_len > 0) {
+                        ws_send_dave_bin(vws, 26, kp, kp_len);
+                        free(kp);
+                    }
+                }
+            }
+        }
+        free(buf);
+    }
+
+    /* Teardown */
+    mctx.stop.store(1);
+    if (pumps_started) {
+        if (v_thr) pthread_join(v_thr, NULL);
+        if (a_thr) pthread_join(a_thr, NULL);
+    }
+    if (cap) stream_avcap_close(cap);
+    if (rtp) stream_rtp_close(rtp);
+    if (dave) stream_dave_destroy(dave);
+    stream_ws_close(vws);
+
+    pthread_mutex_lock(&g_mtx);
+    if (g_st.state != STREAM_STATE_ERROR) g_st.state = STREAM_STATE_IDLE;
+    g_st.paused = 0;
+    g_st.live_fps = 0;
+    g_st.live_video_kbps = 0;
+    g_st.dave_version = 0;
+    g_stream_thr_running = 0;
+    pthread_mutex_unlock(&g_mtx);
+
+    slog("[stream] session thread exited\n");
+    return NULL;
+}
+
+/* ---- Main Discord Gateway v10 Thread ---- */
+static void *main_gw_thread(void *arg) {
+    (void)arg;
+
+    while (!g_quit.load()) {
+        slog("[gw] connecting to wss://gateway.discord.gg/?v=10&encoding=json\n");
+        stream_ws_t *ws = stream_ws_connect("gateway.discord.gg", 443, "/?v=10&encoding=json");
+        if (!ws) {
+            sleep(3);
+            continue;
+        }
+
+        pthread_mutex_lock(&g_mtx);
+        g_main_ws = ws;
+        g_st.gw_connected = 1;
+        pthread_mutex_unlock(&g_mtx);
+
+        uint64_t hb_interval = 41250;
+        uint64_t last_hb = now_ms();
+        uint64_t last_ping = now_ms();
+        uint64_t last_pres = 0;
+        int64_t last_seq = -1;
+        int sent_identify = 0;
+        int got_ready = 0;
+        std::string cur_game_tid = "\x01";
+
+        while (!g_quit.load()) {
+            uint64_t t = now_ms();
+            if (sent_identify && t - last_hb >= hb_interval) {
+                json hb = {{"op", 1}, {"d", last_seq >= 0 ? json(last_seq) : json(nullptr)}};
+                ws_send_json(ws, hb);
+                last_hb = t;
+            }
+            if (got_ready && (last_pres == 0 || t - last_pres >= 5000)) {
+                last_pres = t;
+                char gtid[16] = {0}, gname[128] = {0};
+                presence_detect_game(gtid, sizeof(gtid), gname, sizeof(gname));
+                if (cur_game_tid != gtid) {
+                    cur_game_tid = gtid;
+                    pthread_mutex_lock(&g_mtx);
+                    snprintf(g_st.game_title_id, sizeof(g_st.game_title_id), "%s", gtid);
+                    snprintf(g_st.game_title, sizeof(g_st.game_title), "%s", gname);
+                    pthread_mutex_unlock(&g_mtx);
+
+                    json acts = json::array();
+                    if (gname[0]) {
+                        acts.push_back({
+                            {"name", std::string(gname)},
+                            {"type", 0},
+                            {"details", "Playing on PlayStation 5"},
+                            {"timestamps", {{"start", stream_ws_utc_now_ms()}}}
+                        });
+                    }
+                    json pres = {
+                        {"op", 3},
+                        {"d", {
+                            {"since", 0},
+                            {"activities", acts},
+                            {"status", "online"},
+                            {"afk", false}
+                        }}
+                    };
+                    ws_send_json(ws, pres);
+                    slog("[presence] active game: %s '%s' -> OP 3 PRESENCE_UPDATE\n",
+                         gtid[0] ? gtid : "(none)", gname[0] ? gname : "Home");
+                }
+            }
+
+            /* Check pending UI actions */
+            int do_claim_voice = 0, do_create = 0, do_delete = 0, do_launch = 0;
+            int use_bridge_now = 0;
+            std::string gid, cid, skey;
+            pthread_mutex_lock(&g_mtx);
+            if (g_want_stop) {
+                g_want_stop = 0;
+                g_want_stream = 0;
+                g_waiting_voice_claim = 0;
+                g_stream_stop.store(1);
+                use_bridge_now = g_use_bridge;
+                if (!g_stream_key.empty()) {
+                    skey = g_stream_key;
+                    g_stream_key.clear();
+                    do_delete = 1;
+                }
+                g_have_stream_create = 0;
+                g_have_stream_server = 0;
+                if (!g_stream_thr_running && g_st.state != STREAM_STATE_ERROR)
+                    g_st.state = STREAM_STATE_IDLE;
+            } else if (g_want_stream && g_st.in_voice && !g_stream_thr_running) {
+                g_want_stream = 0;
+                gid = g_st.guild_id;
+                cid = g_st.channel_id;
+                g_have_stream_create = 0;
+                g_have_stream_server = 0;
+                g_st.state = STREAM_STATE_CONNECTING;
+                g_connect_start_ms = t;
+                g_st.last_error[0] = '\0';
+                g_st.video_frames = 0;
+                g_st.video_keyframes = 0;
+                g_st.video_bytes = 0;
+                g_st.audio_packets = 0;
+                g_st.audio_bytes = 0;
+                if (g_voice_session_id != g_session_id && bridge_is_ready()) {
+                    /* Simultaneous Game Base voice + Go Live via SceDiscordDaemon bridge! */
+                    dd_bridge_ctx bctx;
+                    if (bridge_read(&bctx) == 0) {
+                        g_dd_last_sc_seq = bctx.sc_seq;
+                        g_dd_last_ssu_seq = bctx.ssu_seq;
+                    }
+                    g_use_bridge = 1;
+                    use_bridge_now = 1;
+                    g_waiting_voice_claim = 0;
+                    do_create = 1;
+                } else if (g_voice_session_id != g_session_id && g_dd_pid > 0) {
+                    /* SceDiscordDaemon is active — never send OP 4 voice-claim (which would kick PS5 out of voice!) */
+                    slog("[gw] daemon bridge armed (pid=%d) but gw_ws not captured yet — aborting start to keep voice alive\n", (int)g_dd_pid);
+                    g_use_bridge = 0;
+                    g_st.state = STREAM_STATE_IDLE;
+                    snprintf(g_st.last_error, sizeof(g_st.last_error), "voice bridge warming up, retry");
+                } else if (g_voice_session_id != g_session_id) {
+                    g_use_bridge = 0;
+                    use_bridge_now = 0;
+                    g_waiting_voice_claim = 1;
+                    do_claim_voice = 1;
+                } else {
+                    g_use_bridge = 0;
+                    use_bridge_now = 0;
+                    g_waiting_voice_claim = 0;
+                    do_create = 1;
+                }
+            }
+            if (g_st.state == STREAM_STATE_CONNECTING && !g_stream_thr_running &&
+                g_connect_start_ms > 0 && t - g_connect_start_ms >= 15000) {
+                slog("[gw] connect timed out after 15s -> resetting to idle\n");
+                g_st.state = STREAM_STATE_IDLE;
+                g_connect_start_ms = 0;
+                g_waiting_voice_claim = 0;
+                snprintf(g_st.last_error, sizeof(g_st.last_error), "connect timeout");
+            }
+            if (g_use_bridge && !g_stream_thr_running) {
+                dd_bridge_ctx bctx;
+                if (bridge_read(&bctx) == 0) {
+                    if (bctx.sc_seq != g_dd_last_sc_seq) {
+                        g_dd_last_sc_seq = bctx.sc_seq;
+                        bctx.sc_stream_key[sizeof(bctx.sc_stream_key) - 1] = '\0';
+                        bctx.sc_rtc_server_id[sizeof(bctx.sc_rtc_server_id) - 1] = '\0';
+                        bctx.sc_rtc_channel_id[sizeof(bctx.sc_rtc_channel_id) - 1] = '\0';
+                        if (!bctx.sc_rtc_server_id[0] || !bctx.sc_rtc_channel_id[0]) {
+                            /* Seen right after STREAM_DELETE: no RTC server yet. Accepting it
+                             * would mark a stream as created with nothing to connect to. */
+                            slog("[bridge] ignored STREAM_CREATE without rtc server (key=%s)\n",
+                                 bctx.sc_stream_key);
+                        } else {
+                            g_stream_key     = bctx.sc_stream_key;
+                            g_rtc_server_id  = bctx.sc_rtc_server_id;
+                            g_rtc_channel_id = bctx.sc_rtc_channel_id;
+                            g_have_stream_create = 1;
+                            slog("[bridge] STREAM_CREATE key=%s rtc_srv=%s rtc_ch=%s\n",
+                                 g_stream_key.c_str(), g_rtc_server_id.c_str(), g_rtc_channel_id.c_str());
+                        }
+                    }
+                    if (bctx.ssu_seq != g_dd_last_ssu_seq) {
+                        g_dd_last_ssu_seq = bctx.ssu_seq;
+                        bctx.ssu_endpoint[sizeof(bctx.ssu_endpoint) - 1] = '\0';
+                        bctx.ssu_token[sizeof(bctx.ssu_token) - 1] = '\0';
+                        g_stream_endpoint = bctx.ssu_endpoint;
+                        g_stream_token    = bctx.ssu_token;
+                        if (!g_stream_endpoint.empty() && !g_stream_token.empty()) {
+                            g_have_stream_server = 1;
+                        }
+                        slog("[bridge] STREAM_SERVER_UPDATE endpoint=%s\n", g_stream_endpoint.c_str());
+                    }
+                }
+            }
+            if (g_have_stream_create && g_have_stream_server && !g_stream_thr_running) {
+                g_have_stream_create = 0;
+                g_have_stream_server = 0;
+                g_stream_stop.store(0);
+                g_stream_thr_running = 1;
+                do_launch = 1;
+            }
+            if (g_stream_thr_running && !g_stream_key.empty() && t - last_ping >= 20000) {
+                skey = g_stream_key;
+                use_bridge_now = g_use_bridge;
+                last_ping = t;
+            }
+            pthread_mutex_unlock(&g_mtx);
+
+            if (do_delete) {
+                slog("[gw] sending OP 19 STREAM_DELETE (%s, bridge=%d)\n", skey.c_str(), use_bridge_now);
+                json j = {{"op", 19}, {"d", {{"stream_key", skey}}}};
+                if (use_bridge_now) bridge_send_json(j); else ws_send_json(ws, j);
+            } else if (!skey.empty() && !do_create && !do_claim_voice) {
+                json j = {{"op", 21}, {"d", {{"stream_key", skey}}}};
+                if (use_bridge_now) bridge_send_json(j); else ws_send_json(ws, j);
+            }
+            if (do_claim_voice) {
+                slog("[gw] claiming voice session via OP 4 (guild=%s chan=%s)\n", gid.c_str(), cid.c_str());
+                json vsu = {
+                    {"op", 4},
+                    {"d", {
+                        {"guild_id", gid.empty() ? json(nullptr) : json(gid)},
+                        {"channel_id", cid},
+                        {"self_mute", false},
+                        {"self_deaf", false},
+                        {"self_video", false}
+                    }}
+                };
+                ws_send_json(ws, vsu);
+            }
+            if (do_create) {
+                slog("[gw] sending OP 18 STREAM_CREATE (guild=%s chan=%s bridge=%d)\n",
+                     gid.c_str(), cid.c_str(), use_bridge_now);
+                json sc = {
+                    {"op", 18},
+                    {"d", {
+                        {"type", gid.empty() ? "call" : "guild"},
+                        {"guild_id", gid.empty() ? json(nullptr) : json(gid)},
+                        {"channel_id", cid},
+                        {"preferred_region", nullptr}
+                    }}
+                };
+                if (use_bridge_now) {
+                    int brc = bridge_send_json(sc);
+                    usleep(100000); /* wait 100ms for ws_poll tick */
+                    dd_bridge_ctx bctx;
+                    if (bridge_read(&bctx) == 0) {
+                        slog("[bridge] +100ms(rc=%d): gw_ws=%#lx poll_ws=%#lx poll_st=%llu gw_send=%llu ws_poll=%llu cmd_sent=%llu ready=%u sc=%u ssu=%u\n",
+                             brc, (unsigned long)bctx.gw_ws, (unsigned long)bctx.last_poll_ws,
+                             (unsigned long long)bctx.last_poll_state,
+                             (unsigned long long)bctx.cnt_gw_send,
+                             (unsigned long long)bctx.cnt_ws_poll,
+                             (unsigned long long)bctx.cnt_cmd_sent,
+                             bctx.cmd_ready, bctx.sc_seq, bctx.ssu_seq);
+                    }
+                    if (brc != 0) {
+                        pthread_mutex_lock(&g_mtx);
+                        if (g_st.state == STREAM_STATE_CONNECTING && !g_stream_thr_running) {
+                            g_st.state = STREAM_STATE_IDLE;
+                            g_connect_start_ms = 0;
+                            snprintf(g_st.last_error, sizeof(g_st.last_error), "bridge write failed, retry");
+                        }
+                        pthread_mutex_unlock(&g_mtx);
+                    }
+                } else {
+                    ws_send_json(ws, sc);
+                }
+            }
+            int want_pause = g_want_paused.exchange(-1);
+            std::string pause_key;
+            int pause_bridge = 0;
+            pthread_mutex_lock(&g_mtx);
+            if (want_pause >= 0 && !g_stream_key.empty()) {
+                pause_key = g_stream_key;
+                pause_bridge = g_use_bridge;
+            }
+            pthread_mutex_unlock(&g_mtx);
+            if (want_pause >= 0 && !pause_key.empty()) {
+                json pj = {
+                    {"op", 22},
+                    {"d", {{"stream_key", pause_key}, {"paused", want_pause != 0}}}
+                };
+                if (pause_bridge) bridge_send_json(pj); else ws_send_json(ws, pj);
+            }
+
+            if (do_launch) {
+                pthread_create(&g_stream_thr, NULL, stream_session_thread, NULL);
+                pthread_detach(g_stream_thr);
+            }
+
+            uint8_t op_ws = 0;
+            uint8_t *buf = NULL;
+            size_t len = 0;
+            uint16_t close_code = 0;
+            int rr = stream_ws_recv(ws, 100, &op_ws, &buf, &len, &close_code);
+            if (rr < 0) {
+                slog("[gw] Main WS closed (code=%u)\n", (unsigned)close_code);
+                break;
+            }
+            if (rr == 0) continue;
+
+            if (op_ws == WS_OP_TEXT) {
+                json msg = json::parse((const char *)buf, (const char *)buf + len, nullptr, false);
+                if (!msg.is_discarded() && msg.contains("op")) {
+                    int op = msg["op"].get<int>();
+                    if (msg.contains("s") && msg["s"].is_number_integer()) {
+                        last_seq = msg["s"].get<int64_t>();
+                    }
+                    if (op == 10) { /* HELLO */
+                        if (msg.contains("d") && msg["d"].contains("heartbeat_interval"))
+                            hb_interval = (uint64_t)msg["d"]["heartbeat_interval"].get<double>();
+                        json ident = {
+                            {"op", 2},
+                            {"d", {
+                                {"token", g_token},
+                                {"capabilities", 16381},
+                                {"properties", {
+                                    {"os", "Windows"},
+                                    {"browser", "Discord Client"},
+                                    {"device", ""}
+                                }},
+                                {"compress", false}
+                            }}
+                        };
+                        ws_send_json(ws, ident);
+                        sent_identify = 1;
+                        last_hb = now_ms();
+                    } else if (op == 0 && msg.contains("t") && msg["t"].is_string()) {
+                        std::string evt = msg["t"].get<std::string>();
+                        const json &d = msg["d"];
+
+                        if (evt == "READY") {
+                            std::string uid = d.contains("user") ? d["user"].value("id", "") : "";
+                            std::string uname = d.contains("user") ? d["user"].value("username", "") : "";
+                            std::string sid = d.value("session_id", "");
+
+                            std::string found_gid, found_cid, found_vsid;
+                            if (d.contains("guilds") && d["guilds"].is_array()) {
+                                for (const auto &g : d["guilds"]) {
+                                    if (!g.contains("voice_states") || !g["voice_states"].is_array()) continue;
+                                    for (const auto &vs : g["voice_states"]) {
+                                        if (vs.value("user_id", "") == uid &&
+                                            vs.contains("channel_id") && vs["channel_id"].is_string()) {
+                                            found_gid = g.value("id", "");
+                                            found_cid = vs["channel_id"].get<std::string>();
+                                            found_vsid = vs.value("session_id", "");
+                                            break;
+                                        }
+                                    }
+                                    if (!found_cid.empty()) break;
+                                }
+                            }
+
+                            pthread_mutex_lock(&g_mtx);
+                            g_session_id = sid;
+                            snprintf(g_st.user_id, sizeof(g_st.user_id), "%s", uid.c_str());
+                            snprintf(g_st.username, sizeof(g_st.username), "%s", uname.c_str());
+                            if (!found_cid.empty()) {
+                                snprintf(g_st.guild_id, sizeof(g_st.guild_id), "%s", found_gid.c_str());
+                                snprintf(g_st.channel_id, sizeof(g_st.channel_id), "%s", found_cid.c_str());
+                                g_voice_session_id = found_vsid;
+                                g_st.in_voice = 1;
+                            }
+                            pthread_mutex_unlock(&g_mtx);
+                            got_ready = 1;
+                            last_pres = 0;
+                            log_redact_secret(uname.c_str());
+                            log_redact_secret(uid.c_str());
+                            log_redact_secret(sid.c_str());
+                            slog("[gw] READY in_voice=%d\n", !found_cid.empty());
+                        } else if (evt == "VOICE_STATE_UPDATE") {
+                            std::string uid = d.value("user_id", "");
+                            std::string vsid = d.value("session_id", "");
+                            pthread_mutex_lock(&g_mtx);
+                            if (uid == g_st.user_id) {
+                                if (d.contains("channel_id") && d["channel_id"].is_string()) {
+                                    std::string cid_new = d["channel_id"].get<std::string>();
+                                    std::string gid_new = (d.contains("guild_id") && d["guild_id"].is_string())
+                                                          ? d["guild_id"].get<std::string>() : "";
+                                    snprintf(g_st.guild_id, sizeof(g_st.guild_id), "%s", gid_new.c_str());
+                                    snprintf(g_st.channel_id, sizeof(g_st.channel_id), "%s", cid_new.c_str());
+                                    g_voice_session_id = vsid;
+                                    g_st.in_voice = 1;
+                                    int ours = (vsid == g_session_id);
+                                    slog("[gw] self joined voice guild=%s chan=%s vsid=%.8s ours=%d\n",
+                                         gid_new.c_str(), cid_new.c_str(), vsid.c_str(), ours);
+                                    if (g_waiting_voice_claim && ours) {
+                                        g_waiting_voice_claim = 0;
+                                        g_want_stream = 1;
+                                    }
+                                } else {
+                                    g_st.in_voice = 0;
+                                    g_st.guild_id[0] = '\0';
+                                    g_st.channel_id[0] = '\0';
+                                    g_voice_session_id.clear();
+                                    g_waiting_voice_claim = 0;
+                                    g_want_stop = 1;
+                                    slog("[gw] self left voice -> stopping stream\n");
+                                }
+                            }
+                            pthread_mutex_unlock(&g_mtx);
+                        } else if (evt == "STREAM_CREATE") {
+                            pthread_mutex_lock(&g_mtx);
+                            g_stream_key     = d.value("stream_key", "");
+                            g_rtc_server_id  = d.value("rtc_server_id", "");
+                            g_rtc_channel_id = d.value("rtc_channel_id", "");
+                            g_st.viewer_count = (d.contains("viewer_ids") && d["viewer_ids"].is_array())
+                                                ? (uint32_t)d["viewer_ids"].size() : 0;
+                            g_have_stream_create = 1;
+                            pthread_mutex_unlock(&g_mtx);
+                            slog("[gw] STREAM_CREATE key=%s rtc_srv=%s rtc_ch=%s\n",
+                                 g_stream_key.c_str(), g_rtc_server_id.c_str(), g_rtc_channel_id.c_str());
+                        } else if (evt == "STREAM_UPDATE") {
+                            pthread_mutex_lock(&g_mtx);
+                            if (d.contains("viewer_ids") && d["viewer_ids"].is_array()) {
+                                g_st.viewer_count = (uint32_t)d["viewer_ids"].size();
+                            }
+                            pthread_mutex_unlock(&g_mtx);
+                        } else if (evt == "STREAM_SERVER_UPDATE") {
+                            pthread_mutex_lock(&g_mtx);
+                            g_stream_endpoint = d.value("endpoint", "");
+                            g_stream_token    = d.value("token", "");
+                            if (!g_stream_endpoint.empty() && !g_stream_token.empty()) {
+                                g_have_stream_server = 1;
+                            }
+                            pthread_mutex_unlock(&g_mtx);
+                            slog("[gw] STREAM_SERVER_UPDATE endpoint=%s\n", g_stream_endpoint.c_str());
+                        } else if (evt == "STREAM_DELETE") {
+                            std::string reason = d.value("reason", "");
+                            slog("[gw] STREAM_DELETE reason=%s\n", reason.c_str());
+                            pthread_mutex_lock(&g_mtx);
+                            g_stream_stop.store(1);
+                            g_stream_key.clear();
+                            g_st.viewer_count = 0;
+                            if (!g_stream_thr_running) {
+                                g_st.state = STREAM_STATE_ERROR;
+                                snprintf(g_st.last_error, sizeof(g_st.last_error),
+                                         "Stream closed by Discord (%s)",
+                                         reason.empty() ? "unknown" : reason.c_str());
+                            }
+                            pthread_mutex_unlock(&g_mtx);
+                        }
+                    }
+                }
+            }
+            free(buf);
+        }
+
+        pthread_mutex_lock(&g_mtx);
+        g_main_ws = NULL;
+        g_st.gw_connected = 0;
+        pthread_mutex_unlock(&g_mtx);
+        stream_ws_close(ws);
+        if (!g_quit.load()) sleep(3);
+    }
+    return NULL;
+}
+
+/* ---- Public C API ---- */
+extern "C" int stream_gw_start(void) {
+    std::string user;
+    if (load_discord_token(g_token, user) != 0) {
+        slog("[gw] ERROR: no Discord token in vault.bin or token.txt\n");
+        pthread_mutex_lock(&g_mtx);
+        snprintf(g_st.last_error, sizeof(g_st.last_error),
+                 "No Discord token found (log in with ps5-discord-ng first)");
+        pthread_mutex_unlock(&g_mtx);
+        return -1;
+    }
+    pthread_mutex_lock(&g_mtx);
+    snprintf(g_st.username, sizeof(g_st.username), "%s", user.c_str());
+    pthread_mutex_unlock(&g_mtx);
+
+    g_quit.store(0);
+    if (pthread_create(&g_gw_thr, NULL, main_gw_thread, NULL) == 0) {
+        g_gw_thr_started = 1;
+        return 0;
+    }
+    return -1;
+}
+
+extern "C" void stream_gw_stop_all(void) {
+    g_stream_stop.store(1);
+    g_quit.store(1);
+    if (g_gw_thr_started) {
+        pthread_join(g_gw_thr, NULL);
+        g_gw_thr_started = 0;
+    }
+}
+
+extern "C" int stream_gw_request_start(uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate) {
+    pthread_mutex_lock(&g_mtx);
+    if (!g_st.gw_connected) {
+        snprintf(g_st.last_error, sizeof(g_st.last_error), "Not connected to Discord Gateway");
+        pthread_mutex_unlock(&g_mtx);
+        return -1;
+    }
+    if (!g_st.in_voice) {
+        snprintf(g_st.last_error, sizeof(g_st.last_error), "Join a Discord voice channel first!");
+        pthread_mutex_unlock(&g_mtx);
+        return -1;
+    }
+    if (g_stream_thr_running) {
+        pthread_mutex_unlock(&g_mtx);
+        return 0;
+    }
+    g_req_cfg.width = width ? width : 1280;
+    g_req_cfg.height = height ? height : 720;
+    g_req_cfg.fps = fps ? fps : 30;
+    g_req_cfg.bitrate = bitrate ? bitrate : 5000000;
+    g_req_cfg.audio_bps = 128000;
+    g_want_stream = 1;
+    g_want_stop = 0;
+    pthread_mutex_unlock(&g_mtx);
+    return 0;
+}
+
+extern "C" void stream_gw_request_stop(void) {
+    pthread_mutex_lock(&g_mtx);
+    g_want_stop = 1;
+    g_stream_stop.store(1);
+    if (g_st.state == STREAM_STATE_LIVE || g_st.state == STREAM_STATE_CONNECTING)
+        g_st.state = STREAM_STATE_STOPPING;
+    pthread_mutex_unlock(&g_mtx);
+}
+
+extern "C" void stream_gw_request_keyframe(void) {
+    g_stream_force_kf.store(1);
+}
+
+extern "C" void stream_gw_get_status(stream_status_t *out) {
+    pthread_mutex_lock(&g_mtx);
+    *out = g_st;
+    pthread_mutex_unlock(&g_mtx);
+}
+
+extern "C" void stream_gw_set_daemon_bridge(int dd_pid, uint64_t dd_cave) {
+    pthread_mutex_lock(&g_mtx);
+    g_dd_pid = dd_pid;
+    g_dd_cave = dd_cave;
+    if (dd_pid <= 0 || dd_cave == 0) {
+        g_dd_last_sc_seq = 0;
+        g_dd_last_ssu_seq = 0;
+    }
+    pthread_mutex_unlock(&g_mtx);
+    slog("[bridge] daemon bridge %s (pid=%d cave=%#lx)\n",
+         (dd_pid > 0 && dd_cave) ? "ARMED" : "CLEARED", dd_pid, (unsigned long)dd_cave);
+}

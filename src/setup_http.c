@@ -13,6 +13,7 @@
 #include "remote_auth.h"
 #include "setup_http.h"
 #include "vault.h"
+#include "version.h"
 
 typedef struct notify_request { char u[45]; char message[3075]; } notify_request_t;
 int sceKernelSendNotificationRequest(int, notify_request_t *, size_t, int);
@@ -66,9 +67,10 @@ static const char SETUP_HTML[] =
 "<a id='openapp' class='btn' style='display:none' target='_blank'>Open in Discord App</a>"
 "<button class='btn sec' onclick='startQR()'>Refresh QR</button>"
 "<details><summary>Or paste token manually</summary>"
+"<p style='color:#f0b232'>Use the QR code if you can. A token copied from a browser can make Discord email you about suspicious activity. Only paste one if QR sign-in keeps failing.</p>"
 "<input id='tok' type='password' placeholder='Discord user token'>"
 "<button class='btn' onclick='saveManual()'>Save Token</button>"
-"</details></div><script>"
+"</details><p style='margin-top:14px;font-size:11px;color:#72767d'>ps5-discord-ng " DNG_VERSION_FULL "</p></div><script>"
 "let lastUrl='';"
 "async function startQR(){lastUrl='';document.getElementById('status').textContent='Connecting to Discord...';"
 "document.getElementById('qrbox').style.display='none';document.getElementById('openapp').style.display='none';"
@@ -82,13 +84,13 @@ static const char SETUP_HTML[] =
 "document.getElementById('qrbox').style.display='inline-block';"
 "const a=document.getElementById('openapp');a.href=d.qr_url;a.style.display='inline-block';}}"
 "else if(d.state===3){st.textContent='Scanned as '+d.username+' — tap Log In on your phone!';}"
-"else if(d.state===4){st.style.color='#23a559';st.textContent='Signed in! Discord is now active on your PS5. You can close this page.';return;}"
+"else if(d.state===4){st.style.color='#23a559';st.textContent='Signed in! Sign out and back in on your PS5 once to show the Voice Chat panel Go Live button.';return;}"
 "else if(d.state===5){st.style.color='#f23f43';st.textContent='Error: '+d.error;}"
 "else if(d.state===6){st.textContent='Cancelled on phone — click Refresh QR.';}"
 "}catch(e){} setTimeout(poll,1000);}"
 "async function saveManual(){const t=document.getElementById('tok').value.trim();if(!t)return;"
 "const r=await fetch('/api/manual',{method:'POST',body:t});"
-"if(r.ok){const st=document.getElementById('status');st.style.color='#23a559';st.textContent='Saved! Discord is now active on your PS5.';}}"
+"if(r.ok){const st=document.getElementById('status');st.style.color='#23a559';st.textContent='Saved! Sign out and back in on your PS5 once to show the Voice Chat panel Go Live button.';}}"
 "poll();"
 "</script></body></html>";
 
@@ -137,7 +139,7 @@ int setup_http_run(struct vault_creds *out_creds) {
     char ip[64];
     get_lan_ip(ip, sizeof(ip));
     remote_auth_start();
-    ps5_notify("Discord NG: Open http://%s:%d to sign in", ip, bound_port);
+    ps5_notify("Discord NG %s: Open http://%s:%d to sign in", DNG_VERSION, ip, bound_port);
     fprintf(stderr, "[discord-ng] setup server listening on http://%s:%d\n", ip, bound_port);
 
     int done = 0;
