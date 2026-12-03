@@ -47,10 +47,22 @@
 
 <div class="card">
   <strong>Manual Token / Switch Account</strong>
+  <details style="margin:8px 0;">
+    <summary style="cursor:pointer;color:#7fb2ff;font-weight:600;">Getting &ldquo;Try again&rdquo; or logged out? Use your browser token instead</summary>
+    <div style="font-size:.88em;color:#aab6c8;margin:8px 0 4px 0;line-height:1.5;">
+      Some accounts have fresh QR tokens revoked by Discord on voice join.
+      Using an existing browser token (or an alt Discord account) avoids this.
+      <ol style="margin:8px 0 0 20px;padding:0;">
+        <li>Open <a href="https://discord.com/app" target="_blank" rel="noreferrer" style="color:#7fb2ff;">https://discord.com/app</a> in your PC browser while signed in.</li>
+        <li>Press <b>F12</b> &rarr; <b>Network</b> tab &rarr; type <code style="background:#0d1017;padding:1px 5px;border-radius:4px;">api/v9</code> in the Filter box (click any channel if empty).</li>
+        <li>Click any row &rarr; <b>Headers</b> &rarr; scroll to <b>Request Headers</b> &rarr; copy <code style="background:#0d1017;padding:1px 5px;border-radius:4px;">authorization</code>, paste below, and click <b>Set Token</b>.</li>
+      </ol>
+    </div>
+  </details>
   <div class="row">
     <input id="token" placeholder="Discord token" size="40" type="password">
     <select id="ttype"><option value="raw">raw</option><option value="bearer">Bearer</option></select>
-    <button id="tokBtn">Upload + hot-update</button>
+    <button id="tokBtn">Set Token (upload + hot-update)</button>
   </div>
   <div class="sub">Uploads /data/discord_ng/token.txt (+mode.txt), then re-sends the payload so main.c encrypts it into vault.bin and hot-updates the live caves — no reboot.</div>
 </div>
