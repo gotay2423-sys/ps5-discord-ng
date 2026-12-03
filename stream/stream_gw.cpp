@@ -34,6 +34,7 @@ extern "C" int ps5_bridge_write(pid_t pid, uintptr_t addr, const void *buf, size
 static const uint8_t VAULT_MAGIC[8] = {'D','S','C','N','G','V','0','1'};
 #define VAULT_PATH "/data/discord_ng/vault.bin"
 #define TOKEN_FALLBACK_PATH "/data/discord_ng/token.txt"
+#define REAUTH_PATH "/data/discord_ng/reauth"
 
 struct vault_creds {
     uint32_t raw_mode;
@@ -253,6 +254,7 @@ static int g_stream_thr_running = 0;
 static std::atomic<int> g_stream_stop{0};
 static std::atomic<int> g_stream_force_kf{0};
 static std::atomic<int> g_want_paused{-1}; /* -1 = no change, 0 = resume, 1 = pause */
+static std::atomic<int> g_no_game{0};     /* 1 while presence sees no game running */
 
 /* ---- Stream Media Pump Context ---- */
 struct media_ctx {
@@ -293,6 +295,10 @@ static void *video_pump_thread(void *arg) {
         int is_kf = 0;
         uint64_t pts_us = 0;
         int n = stream_avcap_read_video(m->cap, raw, raw_cap, &is_kf, &pts_us);
+        /* The Home screen encodes as black frames instead of the privacy code, so
+         * drop frames and pause while presence sees no game running. */
+        int no_game = (n > 0 && g_no_game.load());
+        if (no_game) n = 0;
         if (n == 0) {
             /* Privacy-guarded / PS5 Home screen (0x8195000e): auto-pause after 500ms */
             uint64_t t_now = now_ms();
@@ -307,7 +313,7 @@ static void *video_pump_thread(void *arg) {
                 pthread_mutex_unlock(&g_mtx);
                 slog("[video] Home/privacy screen -> OP 22 STREAM_SET_PAUSED (paused=true)\n");
             }
-            usleep(33000);
+            if (!no_game) usleep(33000);
             continue;
         }
         if (n < 0) {
@@ -374,6 +380,11 @@ static void *audio_pump_thread(void *arg) {
 
     slog("[audio] pump started\n");
     while (!m->stop.load() && !g_stream_stop.load()) {
+        if (!stream_avcap_ensure_audio(m->cap)) {
+            /* No game yet (Home screen): retry every 2 s until one starts */
+            for (int i = 0; i < 20 && !m->stop.load() && !g_stream_stop.load(); i++) usleep(100000);
+            continue;
+        }
         int n = stream_avcap_read_audio_opus(m->cap, opus, sizeof(opus));
         if (n < 0) {
             slog("[audio] ReadAudio/Opus ended (%d)\n", n);
@@ -809,6 +820,7 @@ static void *main_gw_thread(void *arg) {
         int sent_identify = 0;
         int got_ready = 0;
         std::string cur_game_tid = "\x01";
+        uint16_t gw_close = 0;
 
         while (!g_quit.load()) {
             uint64_t t = now_ms();
@@ -823,6 +835,7 @@ static void *main_gw_thread(void *arg) {
                 presence_detect_game(gtid, sizeof(gtid), gname, sizeof(gname));
                 if (cur_game_tid != gtid) {
                     cur_game_tid = gtid;
+                    g_no_game.store(gtid[0] == 0);
                     pthread_mutex_lock(&g_mtx);
                     snprintf(g_st.game_title_id, sizeof(g_st.game_title_id), "%s", gtid);
                     snprintf(g_st.game_title, sizeof(g_st.game_title), "%s", gname);
@@ -1061,6 +1074,7 @@ static void *main_gw_thread(void *arg) {
             int rr = stream_ws_recv(ws, 100, &op_ws, &buf, &len, &close_code);
             if (rr < 0) {
                 slog("[gw] Main WS closed (code=%u)\n", (unsigned)close_code);
+                gw_close = close_code;
                 break;
             }
             if (rr == 0) continue;
@@ -1217,6 +1231,21 @@ static void *main_gw_thread(void *arg) {
         g_st.gw_connected = 0;
         pthread_mutex_unlock(&g_mtx);
         stream_ws_close(ws);
+
+        /* 4004 = Authentication failed: the token was revoked (e.g. the user logged
+         * out of the Discord session it came from). Retrying can never succeed, so
+         * ask for a fresh sign-in on the next launch instead. */
+        if (gw_close == 4004) {
+            int fd = open(REAUTH_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            if (fd >= 0) close(fd);
+            pthread_mutex_lock(&g_mtx);
+            snprintf(g_st.last_error, sizeof(g_st.last_error),
+                     "Discord sign-in expired. Relaunch Discord NG to sign in again.");
+            pthread_mutex_unlock(&g_mtx);
+            slog("[gw] token rejected by Discord (4004) — sign-in required on next launch\n");
+            dng_notify("Discord NG: your Discord sign-in expired. Relaunch Discord NG to sign in again.");
+            break;
+        }
         if (!g_quit.load()) sleep(3);
     }
     return NULL;
@@ -1288,10 +1317,6 @@ extern "C" void stream_gw_request_stop(void) {
     if (g_st.state == STREAM_STATE_LIVE || g_st.state == STREAM_STATE_CONNECTING)
         g_st.state = STREAM_STATE_STOPPING;
     pthread_mutex_unlock(&g_mtx);
-}
-
-extern "C" void stream_gw_request_keyframe(void) {
-    g_stream_force_kf.store(1);
 }
 
 extern "C" void stream_gw_get_status(stream_status_t *out) {
